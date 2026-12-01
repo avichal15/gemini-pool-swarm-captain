@@ -348,3 +348,68 @@ def test_mcp_server_tools_and_self_hosted_env_helper() -> None:
         "status": "pending",
         "environment_key": "envkey_test_123",
     }
+
+
+def test_pool_fallback_chain_on_exhaustion() -> None:
+    pool = _make_fake_pool(2)
+    attempted_models: list[str] = []
+
+    class _FakeResp:
+        candidates = ()
+        text = "FALLBACK_OK"
+        usage_metadata = None
+
+    class _FakeModels:
+        def generate_content(self, *, model: str, contents: object, config: object) -> _FakeResp:
+            attempted_models.append(model)
+            if model == "gemini-4-hydrogen":
+                raise InteractionHTTPError(503, "503 UNAVAILABLE")
+            return _FakeResp()
+
+    class _FakeGenAIClient:
+        models = _FakeModels()
+
+    with patch(
+        "gemini_pool_toolkit.context_ops.make_genai_client",
+        return_value=_FakeGenAIClient(),
+    ):
+        res = generate_content_with_pool(
+            pool,
+            "gemini-4-hydrogen",
+            "hi",
+            thinking_level="xhigh",
+            allow_fallback=True,
+        )
+    assert res.fallback_used is True
+    assert res.requested_model == "gemini-4-hydrogen"
+    assert res.model_id == "gemini-3.8-flash"
+    assert res.text == "FALLBACK_OK"
+    assert attempted_models == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.8-flash"]
+
+    agent_models: list[str] = []
+
+    def _fake_agent_post(api_key: str, body: dict, timeout_s: float = 120.0) -> dict:
+        m = body["agent_config"]["model"]
+        agent_models.append(m)
+        if m == "gemini-4-hydrogen":
+            raise InteractionHTTPError(503, "503 UNAVAILABLE")
+        return {
+            "id": "int-fb",
+            "status": "completed",
+            "outputs": [{"type": "text", "text": "OK"}],
+        }
+
+    with patch(
+        "gemini_pool_toolkit.interactions._http_post_interaction",
+        side_effect=_fake_agent_post,
+    ):
+        agent_res = run_antigravity_agent(
+            pool,
+            "hi",
+            model="gemini-4-hydrogen",
+            allow_fallback=True,
+        )
+    assert agent_res.fallback_used is True
+    assert agent_res.model_used == "gemini-3.8-flash"
+    assert agent_res.text == "OK"
+    assert agent_models == ["gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-3.8-flash"]

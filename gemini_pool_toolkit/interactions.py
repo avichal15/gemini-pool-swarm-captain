@@ -8,8 +8,13 @@ from typing import Any
 
 import httpx
 
-from .models import AGENT_SPECS, get_model_spec, validate_thinking_level
-from .pool import GeminiKeyPool, PoolKey
+from .models import (
+    AGENT_SPECS,
+    get_fallback_models,
+    get_model_spec,
+    validate_thinking_level,
+)
+from .pool import GeminiKeyPool, PoolExhaustedError, PoolKey
 
 INTERACTIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 ENVIRONMENTS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/environments"
@@ -35,6 +40,8 @@ class InteractionResult:
     context_tokens_accurate: int
     hops: int
     raw: dict[str, Any]
+    model_used: str = ""
+    fallback_used: bool = False
 
 
 def extract_interaction_text(payload: dict[str, Any]) -> str:
@@ -147,6 +154,7 @@ def run_antigravity_agent(
     background: bool = True,
     poll_interval_s: float = 3.0,
     timeout_s: float = 300.0,
+    allow_fallback: bool = True,
 ) -> InteractionResult:
     """Invoke AI Studio Antigravity Managed Agent via v1beta/interactions across the 35-key pool."""
     agent_spec = AGENT_SPECS.get(agent_id)
@@ -163,47 +171,66 @@ def run_antigravity_agent(
             "because Interactions state is scoped to the originating GCP project key."
         )
 
-    agent_cfg: dict[str, Any] = {"type": "antigravity", "model": model}
-    if max_total_tokens is not None:
-        agent_cfg["max_total_tokens"] = int(max_total_tokens)
+    candidates = [model]
+    if allow_fallback and pinned_key_index is None and not previous_interaction_id:
+        for fb in get_fallback_models(model):
+            if not agent_spec or fb in agent_spec.supported_models:
+                candidates.append(fb)
 
-    body: dict[str, Any] = {
-        "agent": agent_id,
-        "environment": environment,
-        "agent_config": agent_cfg,
-        "input": prompt,
-        "background": bool(background),
-    }
-    if previous_interaction_id:
-        body["previous_interaction_id"] = previous_interaction_id
+    last_exhausted: PoolExhaustedError | None = None
+    for idx, candidate_model in enumerate(candidates):
+        agent_cfg: dict[str, Any] = {"type": "antigravity", "model": candidate_model}
+        if max_total_tokens is not None:
+            agent_cfg["max_total_tokens"] = int(max_total_tokens)
 
-    pool_key, initial = pool.execute_with_rotation(
-        agent_id,
-        lambda k: _http_post_interaction(k.api_key, body, timeout_s=max(60.0, timeout_s)),
-        pinned_key_index=pinned_key_index,
-    )
+        body: dict[str, Any] = {
+            "agent": agent_id,
+            "environment": environment,
+            "agent_config": agent_cfg,
+            "input": prompt,
+            "background": bool(background),
+        }
+        if previous_interaction_id:
+            body["previous_interaction_id"] = previous_interaction_id
 
-    final_payload = initial
-    if background and str(initial.get("status") or "") not in TERMINAL_STATUSES:
-        final_payload = poll_interaction(
-            pool_key,
-            str(initial["id"]),
-            poll_interval_s=poll_interval_s,
-            timeout_s=timeout_s,
+        try:
+            pool_key, initial = pool.execute_with_rotation(
+                f"{agent_id}:{candidate_model}" if idx > 0 else agent_id,
+                lambda k, b=body: _http_post_interaction(
+                    k.api_key, b, timeout_s=max(60.0, timeout_s)
+                ),
+                pinned_key_index=pinned_key_index,
+            )
+        except PoolExhaustedError as exc:
+            last_exhausted = exc
+            continue
+
+        final_payload = initial
+        if background and str(initial.get("status") or "") not in TERMINAL_STATUSES:
+            final_payload = poll_interaction(
+                pool_key,
+                str(initial["id"]),
+                poll_interval_s=poll_interval_s,
+                timeout_s=timeout_s,
+            )
+
+        usage = dict(final_payload.get("usage") or {})
+        return InteractionResult(
+            interaction_id=str(final_payload.get("id") or initial.get("id") or ""),
+            status=str(final_payload.get("status") or ""),
+            text=pool.redact(extract_interaction_text(final_payload)),
+            key_index=pool_key.index,
+            environment_id=final_payload.get("environment_id"),
+            usage=usage,
+            context_tokens_accurate=compute_accurate_context_tokens(usage),
+            hops=1,
+            raw=final_payload,
+            model_used=candidate_model,
+            fallback_used=idx > 0,
         )
 
-    usage = dict(final_payload.get("usage") or {})
-    return InteractionResult(
-        interaction_id=str(final_payload.get("id") or initial.get("id") or ""),
-        status=str(final_payload.get("status") or ""),
-        text=pool.redact(extract_interaction_text(final_payload)),
-        key_index=pool_key.index,
-        environment_id=final_payload.get("environment_id"),
-        usage=usage,
-        context_tokens_accurate=compute_accurate_context_tokens(usage),
-        hops=1,
-        raw=final_payload,
-    )
+    assert last_exhausted is not None
+    raise last_exhausted
 
 
 def run_long_decode(

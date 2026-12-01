@@ -10,8 +10,14 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from .models import get_model_spec, guard_input_budget, validate_thinking_level
-from .pool import GeminiKeyPool, PoolKey
+from .models import (
+    coerce_thinking_level_for_model,
+    get_fallback_models,
+    get_model_spec,
+    guard_input_budget,
+    validate_thinking_level,
+)
+from .pool import GeminiKeyPool, PoolExhaustedError, PoolKey
 
 
 @dataclass(frozen=True)
@@ -24,6 +30,8 @@ class ChatResult:
     output_tokens: int
     total_tokens: int
     latency_ms: float
+    requested_model: str = ""
+    fallback_used: bool = False
 
 
 def make_genai_client(pool_key: PoolKey, *, api_version: str = "v1beta") -> genai.Client:
@@ -78,16 +86,17 @@ def generate_content_with_pool(
     allow_excluded: bool = False,
     override_input_guard: bool = False,
     pinned_key_index: int | None = None,
+    allow_fallback: bool = True,
 ) -> ChatResult:
-    """Call `client.models.generate_content` across the 35-key pool with model guards."""
+    """Call `client.models.generate_content` across the 35-key pool with model fallback."""
     est_tokens = estimate_tokens_rough(prompt) + estimate_tokens_rough(system_instruction or "")
-    spec = guard_input_budget(
+    primary_spec = guard_input_budget(
         model_id,
         est_tokens,
         allow_excluded=allow_excluded,
         override_input_guard=override_input_guard,
     )
-    validated_level = validate_thinking_level(spec.model_id, thinking_level)
+    validate_thinking_level(primary_spec.model_id, thinking_level)
 
     if (cached_content or file_uris) and pinned_key_index is None:
         raise ValueError(
@@ -95,59 +104,82 @@ def generate_content_with_pool(
             "because caches and files belong to a single GCP project key."
         )
 
-    config_kwargs: dict[str, Any] = {}
-    if system_instruction:
-        config_kwargs["system_instruction"] = system_instruction
-    if cached_content:
-        config_kwargs["cached_content"] = cached_content
-    if max_output_tokens is not None:
-        config_kwargs["max_output_tokens"] = int(max_output_tokens)
+    candidates = [primary_spec.model_id]
+    if allow_fallback and pinned_key_index is None and not cached_content and not file_uris:
+        candidates.extend(get_fallback_models(primary_spec.model_id))
 
-    # For gemma-4-*, omit thinking_config unless caller explicitly requests "minimal" or "high".
-    effective_level = validated_level
-    if effective_level is None and spec.family != "gemma-4":
-        effective_level = spec.default_thinking_level
-    if effective_level is not None:
-        config_kwargs["thinking_config"] = types.ThinkingConfig(
-            thinking_level=types.ThinkingLevel(effective_level.upper())
+    last_exhausted: PoolExhaustedError | None = None
+    for idx, candidate_id in enumerate(candidates):
+        spec = guard_input_budget(
+            candidate_id,
+            est_tokens,
+            allow_excluded=allow_excluded,
+            override_input_guard=override_input_guard,
         )
+        eff_level = coerce_thinking_level_for_model(spec.model_id, thinking_level)
+        if eff_level is None and spec.family != "gemma-4":
+            eff_level = spec.default_thinking_level
 
-    contents: Any = prompt
-    if file_uris:
-        contents = [
-            *[types.Part.from_uri(file_uri=uri, mime_type=mime) for uri, mime in file_uris],
-            prompt,
-        ]
+        config_kwargs: dict[str, Any] = {}
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
+        if cached_content:
+            config_kwargs["cached_content"] = cached_content
+        if max_output_tokens is not None:
+            config_kwargs["max_output_tokens"] = int(max_output_tokens)
+        if eff_level is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel(eff_level.upper())
+            )
 
-    cfg = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
+        contents: Any = prompt
+        if file_uris:
+            contents = [
+                *[types.Part.from_uri(file_uri=uri, mime_type=mime) for uri, mime in file_uris],
+                prompt,
+            ]
 
-    started = time.perf_counter()
+        cfg = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
+        started = time.perf_counter()
 
-    def _call(k: PoolKey) -> Any:
-        client = make_genai_client(k)
-        return client.models.generate_content(
-            model=spec.model_id,
-            contents=contents,
-            config=cfg,
-        )
+        def _call(
+            k: PoolKey,
+            m_id: str = spec.model_id,
+            c_payload: Any = contents,
+            c_cfg: Any = cfg,
+        ) -> Any:
+            return make_genai_client(k).models.generate_content(
+                model=m_id,
+                contents=c_payload,
+                config=c_cfg,
+            )
 
-    used_key, resp = pool.execute_with_rotation(
-        spec.model_id,
-        _call,
-        pinned_key_index=pinned_key_index,
-    )
-    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-    text, p_tok, t_tok, o_tok, tot_tok = _extract_text_and_usage(resp)
-    return ChatResult(
-        model_id=spec.model_id,
-        key_index=used_key.index,
-        text=pool.redact(text),
-        prompt_tokens=p_tok,
-        thoughts_tokens=t_tok,
-        output_tokens=o_tok,
-        total_tokens=tot_tok,
-        latency_ms=elapsed_ms,
-    )
+        try:
+            used_key, resp = pool.execute_with_rotation(
+                spec.model_id,
+                _call,
+                pinned_key_index=pinned_key_index,
+            )
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            text, p_tok, t_tok, o_tok, tot_tok = _extract_text_and_usage(resp)
+            return ChatResult(
+                model_id=spec.model_id,
+                key_index=used_key.index,
+                text=pool.redact(text),
+                prompt_tokens=p_tok,
+                thoughts_tokens=t_tok,
+                output_tokens=o_tok,
+                total_tokens=tot_tok,
+                latency_ms=elapsed_ms,
+                requested_model=primary_spec.model_id,
+                fallback_used=idx > 0,
+            )
+        except PoolExhaustedError as exc:
+            last_exhausted = exc
+            continue
+
+    assert last_exhausted is not None
+    raise last_exhausted
 
 
 def upload_file(

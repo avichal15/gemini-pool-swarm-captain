@@ -320,3 +320,35 @@ def guard_input_budget(
             "Shorten the prompt or pass override_input_guard=True / --force-input."
         )
     return spec
+
+
+FALLBACK_CHAINS: dict[str, tuple[str, ...]] = {
+    "gemini-4-hydrogen": ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"),
+    "gemini-3.8-flash": ("gemini-3.6-flash", "gemini-3.5-flash-lite"),
+    "gemini-3.6-flash": ("gemini-3.8-flash", "gemini-3.5-flash-lite"),
+    "gemini-3.5-flash-lite": ("gemini-3.6-flash", "gemini-3.8-flash"),
+    "gemma-4-26b-a4b-it": ("gemini-3.5-flash-lite", "gemini-3.6-flash"),
+}
+
+
+def get_fallback_models(model_id: str) -> tuple[str, ...]:
+    """Return ordered same-pool fallback model IDs when all 35 keys fail for `model_id`."""
+    normalized = strip_model_prefix(model_id)
+    return FALLBACK_CHAINS.get(normalized, ())
+
+
+def coerce_thinking_level_for_model(model_id: str, thinking_level: str | None) -> str | None:
+    """Map `thinking_level` to the closest valid level when failing over across models."""
+    if thinking_level is None:
+        return None
+    spec = get_model_spec(model_id)
+    lvl = thinking_level.strip().lower()
+    if lvl in spec.thinking_levels:
+        return lvl
+    if spec.family == "gemma-4":
+        return "minimal" if lvl in ("none", "minimal", "low", "medium") else "high"
+    if lvl == "xhigh" and "high" in spec.thinking_levels:
+        return "high"
+    if lvl == "minimal" and "low" in spec.thinking_levels:
+        return "low"
+    return spec.default_thinking_level

@@ -73,6 +73,7 @@ def pool_antigravity_agent(
     pinned_key_index: int | None = None,
     background: bool = True,
     timeout_s: float = 300.0,
+    allow_fallback: bool = True,
 ) -> dict[str, Any]:
     """Delegate an autonomous task to AI Studio Antigravity (2,100 RPM / 3.5M TPM / 3,500 RPD pool).
 
@@ -90,10 +91,13 @@ def pool_antigravity_agent(
         pinned_key_index=pinned_key_index,
         background=background,
         timeout_s=timeout_s,
+        allow_fallback=allow_fallback,
     )
     return {
         "interaction_id": res.interaction_id,
         "status": res.status,
+        "model_used": res.model_used,
+        "fallback_used": res.fallback_used,
         "key_index": res.key_index,
         "environment_id": res.environment_id,
         "context_tokens_accurate": res.context_tokens_accurate,
@@ -109,6 +113,7 @@ def pool_chat(
     system_instruction: str | None = None,
     max_output_tokens: int | None = None,
     pinned_key_index: int | None = None,
+    allow_fallback: bool = True,
 ) -> dict[str, Any]:
     """Run fast generation across the 35-key pool (3.5-flash-lite, gemma-4-26b, 3.6/3.8/4)."""
     pool = _get_pool()
@@ -120,9 +125,12 @@ def pool_chat(
         system_instruction=system_instruction,
         max_output_tokens=max_output_tokens,
         pinned_key_index=pinned_key_index,
+        allow_fallback=allow_fallback,
     )
     return {
+        "requested_model": res.requested_model,
         "model_id": res.model_id,
+        "fallback_used": res.fallback_used,
         "key_index": res.key_index,
         "latency_ms": res.latency_ms,
         "prompt_tokens": res.prompt_tokens,
