@@ -46,7 +46,7 @@ uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
 ## MCP Server (`gemini-pool`) & `/swarm-captain`
 
 - **MCP Entrypoint**: `gemini-pool-mcp` (`python -m gemini_pool_toolkit.mcp_server`) exposes `pool_status`, `pool_models`, `pool_antigravity_agent`, `pool_chat`, `pool_long_decode`, `pool_batch_submit`, and `pool_batch_status` over `stdio`.
-- **Lean Orchestration Skill**: [skills/swarm-captain/SKILL.md](skills/swarm-captain/SKILL.md) (installed globally at `~/.gemini/config/skills/swarm-captain/SKILL.md`) delegates remote research, `gemma-4-26b-a4b-it` / `gemini-3.5-flash-lite` fan-out, and `>65K` long decode cleanly without touching built-in `/swarm` (archived for reference under `reference/native_swarm-baseline/`).
+- **Lean Orchestration Skill**: [skills/swarm-captain/SKILL.md](skills/swarm-captain/SKILL.md) (installed globally at `~/.gemini/config/skills/swarm-captain/SKILL.md`) works in two modes — **Real `/swarm` Pane Hybrid** (live Swarm Overview + `swarm` board workers using `custom-*` 35-key models & `gemini-pool` MCP tools, wired via [reference/AGENTS-swarm-hybrid-rule.md](reference/AGENTS-swarm-hybrid-rule.md)) and **Standalone Captain** (`gemini-pool` MCP + `invoke_subagent(TypeName="self")` + Verifier Gate) — without touching built-in `/swarm` (archived under `reference/native_swarm-baseline/`).
 - **Self-Hosted Docker Worker**: See [docker/README.md](docker/README.md) (`gemini-pool env-create` + `docker compose`).
 
 ## Tests
